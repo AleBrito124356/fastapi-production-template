@@ -1,0 +1,113 @@
+[project]
+name = "fastapi-production-template"
+version = "0.1.0"
+description = "A production-shaped FastAPI starter: async SQLAlchemy, JWT with refresh rotation, Redis cache and rate limiting, structured logging, tests, Docker and CI."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Alejandro Brito" }]
+keywords = ["fastapi", "sqlalchemy", "alembic", "jwt", "redis", "template"]
+
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.34",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncpg>=0.30",
+    "aiosqlite>=0.20",
+    "alembic>=1.14",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "email-validator>=2.2",
+    "passlib[argon2]>=1.7.4",
+    "argon2-cffi>=23.1",
+    "PyJWT>=2.10",
+    "redis>=5.2",
+    "structlog>=24.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.28",
+    "fakeredis>=2.26",
+    "ruff>=0.8",
+    "mypy>=1.14",
+    "coverage[toml]>=7.6",
+]
+
+[project.urls]
+Repository = "https://github.com/AleBrito124356/fastapi-production-template"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+# --------------------------------------------------------------------------- #
+# Ruff: linter + formatter
+# --------------------------------------------------------------------------- #
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["app", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "C4",  # flake8-comprehensions
+    "SIM", # flake8-simplify
+    "ASYNC", # flake8-async
+]
+ignore = [
+    "B008",  # function calls in argument defaults — FastAPI's Depends() pattern
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
+"app/db/alembic/*" = ["E402"]
+
+# --------------------------------------------------------------------------- #
+# mypy: static types
+# --------------------------------------------------------------------------- #
+[tool.mypy]
+python_version = "3.11"
+plugins = ["pydantic.mypy"]
+warn_redundant_casts = true
+warn_unused_ignores = false
+check_untyped_defs = true
+no_implicit_optional = true
+disallow_incomplete_defs = true
+ignore_missing_imports = false
+
+[[tool.mypy.overrides]]
+# These libraries ship without type stubs.
+module = ["passlib.*", "fakeredis.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["tests.*", "app.db.alembic.*"]
+disallow_incomplete_defs = false
+check_untyped_defs = false
+
+# --------------------------------------------------------------------------- #
+# pytest
+# --------------------------------------------------------------------------- #
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-ra -q"
+
+[tool.coverage.run]
+source = ["app"]
+omit = ["app/db/alembic/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

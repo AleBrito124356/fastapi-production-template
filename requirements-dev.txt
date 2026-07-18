@@ -1,0 +1,12 @@
+# Development and test dependencies. Install after requirements.txt:
+#   pip install -r requirements.txt -r requirements-dev.txt
+
+-r requirements.txt
+
+pytest>=8.3
+pytest-asyncio>=0.24
+httpx>=0.28
+fakeredis>=2.26
+ruff>=0.8
+mypy>=1.14
+coverage[toml]>=7.6
