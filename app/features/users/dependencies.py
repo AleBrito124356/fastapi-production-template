@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import uuid
-from typing import Annotated
+from dataclasses import dataclass
+from typing import Annotated, Any
 
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AuthError, ForbiddenError
-from app.core.security import ACCESS_TOKEN_TYPE, decode_token, is_revoked
+from app.core.security import authenticate_access_token
 from app.db.session import get_db
 from app.features.users.models import User
 from app.features.users.repository import UserRepository
@@ -21,21 +22,33 @@ from app.features.users.service import UserService
 _bearer = HTTPBearer(auto_error=False, description="JWT access token")
 
 
+@dataclass(frozen=True)
+class Principal:
+    """The authenticated user plus the verified claims of the access token used."""
+
+    user: User
+    claims: dict[str, Any]
+
+    @property
+    def family(self) -> str:
+        """Token family (login session) the access token belongs to."""
+
+        return str(self.claims["fam"])
+
+
 def get_user_service(session: Annotated[AsyncSession, Depends(get_db)]) -> UserService:
     return UserService(session)
 
 
-async def get_current_user(
+async def get_current_principal(
     session: Annotated[AsyncSession, Depends(get_db)],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)] = None,
-) -> User:
+) -> Principal:
     if credentials is None or not credentials.credentials:
         raise AuthError("Not authenticated")
 
-    payload = decode_token(credentials.credentials, ACCESS_TOKEN_TYPE)
-
-    if await is_revoked(payload["jti"]):
-        raise AuthError("Token has been revoked")
+    # Signature, claims, and revocation (jti, token family, per-user watermark).
+    payload = await authenticate_access_token(credentials.credentials)
 
     try:
         user_id = uuid.UUID(str(payload["sub"]))
@@ -47,7 +60,13 @@ async def get_current_user(
         raise AuthError("User no longer exists")
     if not user.is_active:
         raise ForbiddenError("This account is disabled")
-    return user
+    return Principal(user=user, claims=payload)
+
+
+async def get_current_user(
+    principal: Annotated[Principal, Depends(get_current_principal)],
+) -> User:
+    return principal.user
 
 
 async def get_current_superuser(
@@ -58,6 +77,7 @@ async def get_current_superuser(
     return user
 
 
+CurrentPrincipal = Annotated[Principal, Depends(get_current_principal)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 CurrentSuperuser = Annotated[User, Depends(get_current_superuser)]
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]

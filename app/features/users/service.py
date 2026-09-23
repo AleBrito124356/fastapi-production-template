@@ -1,8 +1,8 @@
 """Business logic for users.
 
-The service orchestrates the repository, password hashing and transaction commits.
-Routers stay thin: they validate input with schemas, call a service method and
-serialise the result.
+The service orchestrates the repository, password hashing, token sessions and
+transaction commits. Routers stay thin: they validate input with schemas, call a
+service method and serialise the result.
 """
 
 from __future__ import annotations
@@ -12,12 +12,24 @@ from collections.abc import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
+from app.core.exceptions import (
+    AuthError,
+    BadRequestError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+)
 from app.core.security import (
+    REFRESH_TOKEN_TYPE,
     TokenPair,
+    burn_password_check,
+    claim_refresh_token,
     create_token_pair,
+    decode_token,
     hash_password,
     needs_rehash,
+    revoke_all_sessions,
+    revoke_family,
     verify_password,
 )
 from app.features.users.models import User
@@ -45,17 +57,19 @@ class UserService:
         return user
 
     async def authenticate(self, email: str, password: str) -> TokenPair:
+        """Check credentials and start a new login session (token family)."""
+
         user = await self.repo.get_by_email(email)
 
-        # Verify against a stored hash when the user exists, otherwise run the
-        # verify anyway against a dummy value. This keeps the response time roughly
-        # constant and avoids leaking which emails are registered.
+        # Verify against a stored hash when the user exists, otherwise burn the
+        # same amount of time against a dummy hash. This keeps the response time
+        # roughly constant and avoids leaking which emails are registered.
         if user is None:
-            hash_password("timing-attack-mitigation")
-            raise self._invalid_credentials()
+            burn_password_check(password)
+            raise _invalid_credentials()
 
         if not verify_password(password, user.hashed_password):
-            raise self._invalid_credentials()
+            raise _invalid_credentials()
 
         if not user.is_active:
             raise ForbiddenError("This account is disabled")
@@ -65,6 +79,77 @@ class UserService:
             await self.repo.update(user, hashed_password=hash_password(password))
             await self.session.commit()
 
+        return create_token_pair(str(user.id))
+
+    async def refresh(self, refresh_token: str) -> TokenPair:
+        """Redeem a refresh token for a new pair in the same session.
+
+        The token is claimed atomically (a replay revokes the whole session), and
+        a deleted or disabled user cannot mint new tokens.
+        """
+
+        payload = await claim_refresh_token(refresh_token)
+        try:
+            user_id = uuid.UUID(str(payload["sub"]))
+        except ValueError as exc:
+            raise AuthError("Invalid token subject") from exc
+
+        user = await self.repo.get_by_id(user_id)
+        if user is None:
+            raise AuthError("User no longer exists")
+        if not user.is_active:
+            raise ForbiddenError("This account is disabled")
+        return create_token_pair(str(user.id), family=str(payload["fam"]))
+
+    async def logout(
+        self,
+        user: User,
+        current_family: str,
+        refresh_token: str | None = None,
+    ) -> None:
+        """End the caller's session, and the session of ``refresh_token`` if given.
+
+        A refresh token that belongs to somebody else is refused (403) before
+        anything is revoked, so one user cannot log another out.
+        """
+
+        families = {current_family}
+        if refresh_token is not None:
+            payload = decode_token(refresh_token, REFRESH_TOKEN_TYPE)
+            if str(payload["sub"]) != str(user.id):
+                raise ForbiddenError("This refresh token belongs to a different user")
+            families.add(str(payload["fam"]))
+
+        for family in families:
+            await revoke_family(family)
+
+    async def logout_everywhere(self, user: User) -> None:
+        """Invalidate every access and refresh token issued to ``user`` so far."""
+
+        await revoke_all_sessions(str(user.id))
+
+    async def change_password(
+        self,
+        user: User,
+        current_password: str,
+        new_password: str,
+    ) -> TokenPair:
+        """Change the password after re-authentication and end every other session.
+
+        Returns a fresh token pair (a new session) so the caller stays logged in.
+        """
+
+        if not verify_password(current_password, user.hashed_password):
+            raise ForbiddenError("Current password is incorrect")
+        if new_password == current_password:
+            raise BadRequestError("The new password must be different from the current one")
+
+        # Revoke first: if the commit below then fails, the user is logged out with
+        # the old password intact (safe). The reverse order could leave an
+        # attacker's session alive after the password change.
+        await revoke_all_sessions(str(user.id))
+        await self.repo.update(user, hashed_password=hash_password(new_password))
+        await self.session.commit()
         return create_token_pair(str(user.id))
 
     async def get_by_id(self, user_id: uuid.UUID) -> User:
@@ -77,8 +162,6 @@ class UserService:
         fields: dict[str, object] = {}
         if data.full_name is not None:
             fields["full_name"] = data.full_name
-        if data.password is not None:
-            fields["hashed_password"] = hash_password(data.password)
 
         if fields:
             await self.repo.update(user, **fields)
@@ -91,8 +174,6 @@ class UserService:
         total = await self.repo.count()
         return users, total
 
-    @staticmethod
-    def _invalid_credentials() -> Exception:
-        from app.core.exceptions import AuthError
 
-        return AuthError("Incorrect email or password")
+def _invalid_credentials() -> AuthError:
+    return AuthError("Incorrect email or password")

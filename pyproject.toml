@@ -18,7 +18,6 @@ dependencies = [
     "pydantic>=2.10",
     "pydantic-settings>=2.7",
     "email-validator>=2.2",
-    "passlib[argon2]>=1.7.4",
     "argon2-cffi>=23.1",
     "PyJWT>=2.10",
     "redis>=5.2",
@@ -88,7 +87,7 @@ ignore_missing_imports = false
 
 [[tool.mypy.overrides]]
 # These libraries ship without type stubs.
-module = ["passlib.*", "fakeredis.*"]
+module = ["fakeredis.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

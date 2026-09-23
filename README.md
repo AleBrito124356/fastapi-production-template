@@ -19,7 +19,7 @@ This template makes those decisions once, correctly, and documents *why*. It's a
 
 | Area | What's included |
 | --- | --- |
-| **Auth** | Argon2id password hashing, JWT access + refresh, refresh **rotation** with reuse detection, Redis revocation list, `get_current_user` dependency |
+| **Auth** | Argon2id hashing (`argon2-cffi`), JWT access + refresh grouped in **token families** (one per login): atomic single-use refresh rotation, replay detection that revokes the whole session, logout that kills the access token too, `logout-all`, password change that requires the current password and ends every other session |
 | **Database** | SQLAlchemy 2.0 async (`asyncpg`), UUID + timestamp mixins, request-scoped sessions, Alembic wired for async with an initial migration committed |
 | **Feature slices** | `users/` = model → schema → repository → service → router; copy it to add a resource |
 | **Caching** | `@cached` Redis decorator with TTL, deterministic keys, and explicit invalidation helpers |
@@ -27,7 +27,7 @@ This template makes those decisions once, correctly, and documents *why*. It's a
 | **Errors** | Global handlers emitting RFC 9457 `application/problem+json`; never leaks stack traces to clients |
 | **Logging** | `structlog` JSON logs, per-request `request_id` bound to every line and echoed as a header |
 | **Health** | `/health/live` liveness + `/health/ready` readiness that checks Postgres and Redis |
-| **Tests** | `pytest` + `httpx.AsyncClient`, SQLite or Postgres auto-detect, `fakeredis`, full auth edge-case coverage |
+| **Tests** | `pytest` + `httpx.AsyncClient`, SQLite or Postgres auto-detect, `fakeredis` (plus a latency-injecting variant that exposes races), auth edge cases: expiry, audience/issuer, token confusion, tampering, concurrent refresh, replay, logout scope, password change |
 | **Ops** | Multi-stage non-root Dockerfile, docker-compose with healthchecks, GitHub Actions CI, Makefile, ruff + mypy |
 
 ## Architecture
@@ -60,7 +60,8 @@ sequenceDiagram
     C->>M: GET /api/v1/users/me + Bearer token
     M->>M: bind request_id, check rate limit
     M->>D: resolve dependency
-    D->>D: decode + validate JWT, check revocation in Redis
+    D->>D: decode + validate JWT (signature, exp, aud, iss, type)
+    D->>D: one Redis MGET: token jti, session family, user watermark
     D->>DB: load user by id
     D-->>Svc: current user
     Svc-->>C: 200 UserRead + X-Request-ID
@@ -120,12 +121,44 @@ curl -s -X POST localhost:8000/api/v1/auth/login \
 curl -s localhost:8000/api/v1/users/me -H 'authorization: Bearer eyJ...'
 # -> 200  {"id":"...","email":"me@example.com",...}
 
-# Rotate the refresh token (old one is revoked; reusing it now fails)
+# Rotate the refresh token. Each refresh token is single-use: presenting one that
+# was already redeemed is treated as a replay and revokes the whole session.
 curl -s -X POST localhost:8000/api/v1/auth/refresh \
   -H 'content-type: application/json' \
   -d '{"refresh_token":"eyJ..."}'
 # -> 200  {"access_token":"eyJ...","refresh_token":"eyJ...NEW...","token_type":"bearer"}
+
+# Change the password: needs the current one, ends every session on every device,
+# and returns a fresh pair so this client stays logged in.
+curl -s -X POST localhost:8000/api/v1/users/me/password \
+  -H 'authorization: Bearer eyJ...' -H 'content-type: application/json' \
+  -d '{"current_password":"Password123!","new_password":"An0ther-Passw0rd!"}'
+# -> 200  {"access_token":"eyJ...","refresh_token":"eyJ...","token_type":"bearer"}
+# wrong current_password -> 403 (not 401, so refresh-on-401 client logic cannot loop)
+
+# Log out: ends this session; its access token is rejected from now on.
+# The body is optional; a refresh_token in it must belong to the caller (else 403).
+curl -s -X POST localhost:8000/api/v1/auth/logout -H 'authorization: Bearer eyJ...'
+# -> 200  {"detail":"Logged out"}
+
+# Log out everywhere: every token issued to this user so far stops working.
+curl -s -X POST localhost:8000/api/v1/auth/logout-all -H 'authorization: Bearer eyJ...'
+# -> 200  {"detail":"Logged out of all sessions"}
 ```
+
+Endpoints at a glance:
+
+| Method | Path | Auth | Notes |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/auth/register` | - | 201 `UserRead`, 409 on duplicate email |
+| `POST` | `/api/v1/auth/login` | - | starts a new session (token family) |
+| `POST` | `/api/v1/auth/refresh` | refresh token | single-use rotation within the same session |
+| `POST` | `/api/v1/auth/logout` | access token | ends the caller's session (and the one named by `refresh_token`) |
+| `POST` | `/api/v1/auth/logout-all` | access token | ends every session of the user |
+| `GET` | `/api/v1/users/me` | access token | current user |
+| `PATCH` | `/api/v1/users/me` | access token | profile fields only (`full_name`); `password` is refused with 422 |
+| `POST` | `/api/v1/users/me/password` | access token + current password | returns a fresh token pair |
+| `GET` | `/api/v1/users` | superuser | paginated list (`limit`, `offset`) |
 
 An error comes back as `application/problem+json`, always with the request id:
 
@@ -182,7 +215,21 @@ Dockerfile  docker-compose.yml  Makefile  pyproject.toml  alembic.ini
 
 **Why the repository pattern.** The repository is the only layer that imports SQLAlchemy for a table. Services depend on that narrow interface, so business logic can be unit-tested without a database and the persistence layer can change without touching feature code. It also keeps query patterns (like case-insensitive email lookup) in one auditable place instead of scattered across routers.
 
-**Why refresh rotation with a revocation list.** Long-lived refresh tokens are the highest-value credential a client holds. On every refresh we mint a new pair and add the *old* refresh token's `jti` to a Redis set with a TTL equal to its remaining lifetime. Presenting an already-rotated token is therefore detected as reuse and rejected — the classic signal of a stolen token being replayed. The TTL means the revocation list garbage-collects itself and never grows without bound.
+**Why token families and single-use refresh tokens.** Long-lived refresh tokens are the highest-value credential a client holds. Every login mints a *family* id (`fam` claim) that every token of that session carries, through every rotation and into every access token. Redeeming a refresh token claims its `jti` with one atomic `SET ... NX`, so of any number of concurrent requests presenting the same token exactly one wins (a check-then-set would let all of them through). Losing that claim means the token was already redeemed, which is the classic signal of a stolen token being replayed, so the whole family is revoked: the thief's already-rotated pair dies together with the victim's session, as the OAuth 2.0 Security BCP recommends. Other sessions of the same user are untouched.
+
+Revocation state is three kinds of Redis key, all checked with a single `MGET` on every authenticated request:
+
+| Key | Written by | Effect | TTL |
+| --- | --- | --- | --- |
+| `revoked:<jti>` | refresh (claim), `revoke_token` | that one token is spent | token's remaining lifetime |
+| `revoked_family:<fam>` | logout, detected replay | every token of that session | refresh lifetime |
+| `tokens_valid_after:<user_id>` | logout-all, password change | every token issued before the watermark | refresh lifetime |
+
+Every TTL is bounded by the lifetime of the tokens the key can affect, so the revocation state garbage-collects itself. `iat` carries sub-second precision (RFC 7519 allows a non-integer NumericDate) so a pair minted right after a watermark bump stays valid; keep server clocks NTP-synced, as a clock running ahead can reject tokens another server mints in the following instant. If Redis cannot be reached a token cannot be checked, so authenticated requests fail rather than skip the check.
+
+Strict replay detection logs a user out if two browser tabs refresh with the same token at once. Either serialise refreshes on the client (one in-flight refresh) or set `JWT__REFRESH_REUSE_GRACE_SECONDS` (0-60, default 0): a duplicate redemption within that window is still refused with 401 and never mints tokens, but does not revoke the session.
+
+**Why password changes need the current password.** Without it, a stolen 15-minute access token becomes a permanent account takeover. `POST /users/me/password` re-authenticates, revokes every earlier token first (if the database write then fails, the user is logged out with the old password intact, which is safe), and returns a new pair. `PATCH /users/me` refuses a `password` field with a 422 instead of silently ignoring it.
 
 **Why validate `aud` and `iss`, and separate token `type`.** Tokens carry `aud`, `iss`, and a `type` claim. Validating all three means a token minted for another service, or a refresh token, can never be smuggled in where an access token is expected. The test suite pins each of these edge cases.
 

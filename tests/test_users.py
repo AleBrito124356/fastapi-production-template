@@ -30,29 +30,43 @@ async def test_register_rejects_short_password(client):
     assert any(err["field"].endswith("password") for err in body["errors"])
 
 
-async def test_update_me_changes_name_and_password(client):
+async def test_update_me_changes_profile_name(client):
     await register(client, email="update@example.com")
     tokens = await login(client, email="update@example.com")
 
     patched = await client.patch(
         "/api/v1/users/me",
-        json={"full_name": "New Name", "password": "BrandNewPass1!"},
+        json={"full_name": "New Name"},
         headers=auth_header(tokens["access_token"]),
     )
     assert patched.status_code == 200
     assert patched.json()["full_name"] == "New Name"
 
-    # Old password no longer works; the new one does.
+
+async def test_update_me_refuses_password_changes(client):
+    # A stolen access token alone must not be enough to take over the account.
+    await register(client, email="nopw@example.com")
+    tokens = await login(client, email="nopw@example.com")
+
+    patched = await client.patch(
+        "/api/v1/users/me",
+        json={"full_name": "X", "password": "Hijacked123!"},
+        headers=auth_header(tokens["access_token"]),
+    )
+    assert patched.status_code == 422
+    assert "/users/me/password" in patched.json()["errors"][0]["message"]
+
+    # Nothing changed: the old password still works, the new one does not.
     old = await client.post(
         "/api/v1/auth/login",
-        json={"email": "update@example.com", "password": DEFAULT_PASSWORD},
+        json={"email": "nopw@example.com", "password": DEFAULT_PASSWORD},
     )
-    assert old.status_code == 401
+    assert old.status_code == 200
     new = await client.post(
         "/api/v1/auth/login",
-        json={"email": "update@example.com", "password": "BrandNewPass1!"},
+        json={"email": "nopw@example.com", "password": "Hijacked123!"},
     )
-    assert new.status_code == 200
+    assert new.status_code == 401
 
 
 async def test_admin_list_requires_superuser(client, session):

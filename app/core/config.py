@@ -51,6 +51,11 @@ class JWTSettings(BaseModel):
     # audience or issuer from being accepted by another.
     audience: str = "fastapi-production-template"
     issuer: str = "fastapi-production-template"
+    # Presenting an already-redeemed refresh token revokes its whole session. With
+    # a grace period, a duplicate redemption within N seconds of the first (two
+    # browser tabs refreshing at once) is refused with 401 but does NOT revoke the
+    # session; it still never mints tokens. 0 = strict (OAuth 2.0 Security BCP).
+    refresh_reuse_grace_seconds: int = Field(default=0, ge=0, le=60)
 
     @field_validator("secret_key")
     @classmethod
@@ -58,6 +63,12 @@ class JWTSettings(BaseModel):
         if len(value) < 32:
             raise ValueError("JWT secret_key must be at least 32 characters")
         return value
+
+    @property
+    def refresh_lifetime_seconds(self) -> int:
+        """Upper bound on how long any token issued right now can stay valid."""
+
+        return self.refresh_token_expire_days * 86400
 
 
 class RateLimitSettings(BaseModel):

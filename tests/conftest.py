@@ -15,6 +15,7 @@ running Redis server.
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 # Configure the environment BEFORE importing anything that builds Settings.
@@ -77,6 +78,21 @@ async def sessionmaker(engine):
 async def session(sessionmaker):
     async with sessionmaker() as sess:
         yield sess
+
+
+class LatencyRedis(fakeredis.aioredis.FakeRedis):
+    """fakeredis that yields to the event loop on every command.
+
+    A real Redis is a network round trip away, so concurrent requests interleave
+    between commands. Plain fakeredis answers synchronously and hides races such
+    as check-then-set; this subclass exposes them.
+    """
+
+    delay = 0.001
+
+    async def execute_command(self, *args, **options):
+        await asyncio.sleep(self.delay)
+        return await super().execute_command(*args, **options)
 
 
 @pytest_asyncio.fixture
