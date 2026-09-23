@@ -28,7 +28,8 @@ This template makes those decisions once, correctly, and documents *why*. It's a
 | **Logging** | `structlog` JSON logs, per-request `request_id` bound to every line and echoed as a header |
 | **Health** | `/health/live` liveness + `/health/ready` readiness that checks Postgres and Redis |
 | **Tests** | `pytest` + `httpx.AsyncClient`, SQLite or Postgres auto-detect, `fakeredis` (plus a latency-injecting variant that exposes races), auth edge cases: expiry, audience/issuer, token confusion, tampering, concurrent refresh, replay, logout scope, password change |
-| **Ops** | Multi-stage non-root Dockerfile, docker-compose with healthchecks, GitHub Actions CI, Makefile, ruff + mypy |
+| **Config** | `pydantic-settings` with nested env vars; staging/production **refuse to start** with a public or guessable JWT secret, `DEBUG=true` or a wildcard CORS origin |
+| **Ops** | Multi-stage non-root Dockerfile with a `.dockerignore` that keeps `.env` out of the image, docker-compose with healthchecks and no baked-in secret, GitHub Actions CI, Makefile, ruff + mypy |
 
 ## Architecture
 
@@ -75,7 +76,8 @@ cd fastapi-production-template
 
 # 1. Configuration
 cp .env.example .env
-# Then set a real JWT secret in .env:
+# Then set a real JWT secret in .env (the example leaves it empty on purpose;
+# the app and `docker compose` refuse to start without one):
 python -c "import secrets; print('JWT__SECRET_KEY=' + secrets.token_urlsafe(64))"
 
 # 2a. Run the whole stack with Docker (api + postgres + redis, migrations applied)
@@ -260,10 +262,11 @@ The model is picked up by Alembic automatically as long as it's imported in `app
 
 ## Production deploy notes
 
-- **Secrets**: set `JWT__SECRET_KEY` to a 64-char random value from your secret manager. Never ship the placeholder. The app refuses secrets shorter than 32 chars.
-- **Migrations**: run `alembic upgrade head` as a release step *before* the new app version serves traffic, not from inside the web process.
+- **Secrets**: set `JWT__SECRET_KEY` to a 64-char random value from your secret manager. With `ENVIRONMENT=staging` or `production` the app **refuses to start** if the secret is the placeholder, any other secret published in this repo (test/CI values), or guessable (fewer than 8 distinct characters), and likewise with `DEBUG=true` or `"*"` in `CORS_ORIGINS`. The error lists every problem at once and says how to generate a secret. Secrets shorter than 32 characters are refused everywhere. `docker compose` refuses to start while `JWT__SECRET_KEY` is unset or empty.
+- **Images**: `.dockerignore` keeps `.env*` (except `.env.example`), `.git`, virtualenvs, caches, local SQLite files and tests out of the build context, so a developer's secrets never get baked into an image. Compose passes `.env` to the container at runtime through `env_file` instead.
+- **Migrations**: run `alembic upgrade head` as a release step *before* the new app version serves traffic, not from inside the web process. Percent-encode special characters in the database password (`p@ss` becomes `p%40ss`); Alembic handles encoded URLs, and the test suite pins it.
 - **Workers**: the image runs `uvicorn --workers 4`. Size workers to CPU; put it behind a reverse proxy or ingress and terminate TLS there.
-- **Proxy IPs**: set `RATE_LIMIT__TRUST_FORWARDED_FOR=true` *only* when a trusted proxy sets `X-Forwarded-For`, otherwise clients can spoof their rate-limit identity.
+- **Proxy IPs**: set `RATE_LIMIT__TRUSTED_PROXY_COUNT` to the number of reverse proxies you control in front of the app (default 0: use the socket peer and ignore `X-Forwarded-For`). Proxies such as nginx with `$proxy_add_x_forwarded_for` *append* the address they saw, so the client controls everything to the left; the limiter therefore takes the Nth entry from the **right**, and falls back to the peer when the header has fewer entries or the entry is not an IP. Reading the first (leftmost) entry, as the old `TRUST_FORWARDED_FOR=true` did, let any client rotate its rate-limit identity per request. The old flag is still accepted and now means one proxy. If uvicorn itself already rewrites the peer (`--forwarded-allow-ips`), keep the count at 0.
 - **Health checks**: point liveness at `/health/live` and readiness at `/health/ready`. Readiness returns 503 when Postgres or Redis is unreachable so traffic drains cleanly.
 - **Logs**: keep `LOG_JSON=true` in production and ship stdout to your log aggregator; every line has `request_id`, `level`, and timing.
 - **Redis**: caching, rate limiting, and revocation all share one Redis. Use a managed instance with persistence if you rely on revocation surviving a restart.

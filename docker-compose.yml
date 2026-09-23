@@ -3,14 +3,20 @@ services:
     build: .
     ports:
       - "8000:8000"
+    # Settings from your .env (the image itself never contains it, see
+    # .dockerignore). The entries under `environment` below take precedence.
+    env_file:
+      - path: .env
+        required: false
     environment:
       # Compose networking: reach services by their name, not localhost.
       DATABASE__URL: postgresql+asyncpg://postgres:postgres@postgres:5432/app
       REDIS__URL: redis://redis:6379/0
-      # Override this in a real deployment. Generate with:
+      # No default on purpose: compose refuses to start until you set it in .env
+      # or the shell. Generate one with:
       #   python -c "import secrets; print(secrets.token_urlsafe(64))"
-      JWT__SECRET_KEY: CHANGE_ME_TO_A_LONG_RANDOM_SECRET_AT_LEAST_32_CHARS
-      ENVIRONMENT: local
+      JWT__SECRET_KEY: "${JWT__SECRET_KEY:?set JWT__SECRET_KEY in .env (see README Quickstart)}"
+      ENVIRONMENT: "${ENVIRONMENT:-local}"
       LOG_JSON: "true"
     depends_on:
       postgres:

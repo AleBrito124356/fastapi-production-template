@@ -1,0 +1,51 @@
+# The Dockerfile does `COPY . .`: everything not listed here ends up in the image.
+
+# Local secrets and configuration. Never bake these into an image; pass settings
+# as environment variables (docker compose reads .env for that, see env_file).
+.env
+.env.*
+!.env.example
+
+# Version control and CI metadata
+.git
+.gitignore
+.github
+
+# Virtual environments and Python build/cache artefacts
+.venv
+venv
+env
+__pycache__
+**/__pycache__
+*.py[cod]
+*.egg-info
+build
+dist
+
+# Tooling caches and reports
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+.coverage.*
+htmlcov
+coverage.xml
+
+# Local databases (SQLite files from tests or `python -m app run --local`)
+*.db
+*.sqlite
+*.sqlite3
+
+# Not needed at runtime
+tests
+docs
+*.md
+!README.md
+Makefile
+docker-compose*.yml
+Dockerfile
+.dockerignore
+.idea
+.vscode
+.DS_Store
+Thumbs.db

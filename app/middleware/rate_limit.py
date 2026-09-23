@@ -9,6 +9,7 @@ every response; exceeding the limit returns a 429 problem+json with ``Retry-Afte
 
 from __future__ import annotations
 
+import ipaddress
 import time
 import uuid
 
@@ -77,13 +78,45 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 def _client_ip(request: Request) -> str:
-    if settings.rate_limit.trust_forwarded_for:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
-    if request.client is not None:
-        return request.client.host
-    return "unknown"
+    """Return the address to rate-limit on.
+
+    With ``N = trusted_proxy_count`` proxies in front of the app, each proxy
+    appends the address it received the request from to ``X-Forwarded-For``. The
+    Nth entry from the right was therefore written by the outermost trusted proxy
+    and is the real client; everything to its left came from the client and may
+    be forged. Too few entries (a request that bypassed the proxies) or an entry
+    that is not an IP address falls back to the socket peer.
+    """
+
+    peer = request.client.host if request.client is not None else "unknown"
+    hops = settings.rate_limit.proxy_hops
+    if hops <= 0:
+        return peer
+
+    # Repeated X-Forwarded-For headers are equivalent to one comma-joined header.
+    chain = [
+        part.strip()
+        for header in request.headers.getlist("x-forwarded-for")
+        for part in header.split(",")
+        if part.strip()
+    ]
+    if len(chain) < hops:
+        return peer
+    return _parse_ip(chain[-hops]) or peer
+
+
+def _parse_ip(value: str) -> str | None:
+    """Normalise an X-Forwarded-For entry to an IP address, or None if invalid."""
+
+    candidate = value.strip()
+    if candidate.startswith("["):  # "[2001:db8::1]:443"
+        candidate = candidate[1 : candidate.find("]")] if "]" in candidate else ""
+    elif candidate.count(":") == 1:  # "203.0.113.9:51234"
+        candidate = candidate.split(":", 1)[0]
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
 
 
 def _set_headers(response: Response, limit: int, remaining: int, reset: int) -> None:

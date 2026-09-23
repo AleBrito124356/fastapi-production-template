@@ -26,6 +26,19 @@ All notable changes to this template are documented here. The format follows
   new `POST /api/v1/users/me/password`. Before, `PATCH /users/me` changed the
   password with just an access token and every earlier token stayed valid.
 - A deleted or disabled user can no longer mint tokens through `/auth/refresh`.
+- **Unsafe production configuration is refused.** With `ENVIRONMENT=staging` or
+  `production`, settings validation fails on the placeholder JWT secret (it was
+  51 characters, so the old length check accepted it and anyone could forge
+  tokens), the secrets published in the tests and CI, guessable secrets,
+  `DEBUG=true` and `"*"` in `CORS_ORIGINS`.
+- **Rate-limit identity behind proxies cannot be spoofed.** The client IP is the
+  Nth `X-Forwarded-For` entry from the right (`RATE_LIMIT__TRUSTED_PROXY_COUNT`).
+  The old code read the leftmost entry, which the client controls even behind
+  an appending proxy: 20 login attempts against a limit of 3 all went through.
+- **`.env` no longer ends up in the Docker image.** A `.dockerignore` keeps
+  `.env*`, `.git`, virtualenvs, caches and local databases out of `COPY . .`.
+- `docker-compose.yml` no longer hard-codes the placeholder secret; it refuses
+  to start until `JWT__SECRET_KEY` is set.
 
 ### Added
 
@@ -35,11 +48,22 @@ All notable changes to this template are documented here. The format follows
   refresh within N seconds (two browser tabs) without revoking the session.
 - `/auth/logout` accepts an empty body and then ends the caller's session.
 - OpenAPI documents the problem+json error responses of each auth endpoint.
+- `RATE_LIMIT__TRUSTED_PROXY_COUNT`; `RATE_LIMIT__TRUST_FORWARDED_FOR=true` is
+  still accepted and means one proxy.
+- Tests run Alembic as a subprocess: a percent-encoded URL, and `upgrade head`
+  plus `alembic check` so a model change without a migration fails the suite.
+
+### Fixed
+
+- Alembic crashed (`ValueError: invalid interpolation syntax`) when the database
+  URL contained a percent-encoded character, e.g. a password with `@`.
 
 ### Changed
 
 - **Breaking:** `PATCH /api/v1/users/me` no longer accepts `password`; sending
   it returns 422 with a pointer to `POST /api/v1/users/me/password`.
+- `.env.example` ships an empty `JWT__SECRET_KEY`, so a copied `.env` cannot
+  silently run on a public secret; `JWT__ALGORITHM` only accepts HS256/384/512.
 - **Breaking:** tokens without a `fam` claim, i.e. every token issued before
   this version, are rejected. Users log in again once after the upgrade.
 - Password hashing uses `argon2-cffi`'s `PasswordHasher` directly; the

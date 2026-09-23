@@ -3,15 +3,38 @@
 Settings are loaded from environment variables and an optional ``.env`` file.
 Nested settings use a double-underscore delimiter, e.g. ``DATABASE__URL`` maps to
 ``settings.database.url``. See ``.env.example`` for the full list.
+
+Production guardrails
+---------------------
+When ``ENVIRONMENT`` is ``staging`` or ``production`` the settings object refuses
+to build (and therefore the app refuses to start) if the configuration is unsafe:
+a public or guessable JWT secret, ``DEBUG=true`` or a wildcard CORS origin.
 """
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger("app.config")
+
+PLACEHOLDER_JWT_SECRET = "CHANGE_ME_TO_A_LONG_RANDOM_SECRET_AT_LEAST_32_CHARS"
+GENERATE_SECRET_HINT = 'python -c "import secrets; print(secrets.token_urlsafe(64))"'
+
+# Secrets that are published in this repository (docs, CI, tests) and so must be
+# treated as known to attackers: a token signed with any of them is forgeable.
+KNOWN_PUBLIC_SECRETS = frozenset(
+    {
+        PLACEHOLDER_JWT_SECRET,
+        "test-secret-key-that-is-at-least-32-characters",
+        "ci-secret-key-that-is-at-least-32-characters-long",
+    }
+)
+DEPLOYED_ENVIRONMENTS = frozenset({"staging", "production"})
 
 
 class DatabaseSettings(BaseModel):
@@ -43,10 +66,12 @@ class JWTSettings(BaseModel):
     """JSON Web Token configuration for the auth subsystem."""
 
     # Generate one with: python -c "import secrets; print(secrets.token_urlsafe(64))"
-    secret_key: str = "CHANGE_ME_TO_A_LONG_RANDOM_SECRET_AT_LEAST_32_CHARS"
-    algorithm: str = "HS256"
-    access_token_expire_minutes: int = 15
-    refresh_token_expire_days: int = 7
+    # The default placeholder is accepted only outside staging/production.
+    secret_key: str = PLACEHOLDER_JWT_SECRET
+    # Only HMAC algorithms make sense with a shared secret.
+    algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
+    access_token_expire_minutes: int = Field(default=15, ge=1)
+    refresh_token_expire_days: int = Field(default=7, ge=1)
     # ``aud`` and ``iss`` claims. Validating both prevents a token minted for one
     # audience or issuer from being accepted by another.
     audience: str = "fastapi-production-template"
@@ -61,7 +86,10 @@ class JWTSettings(BaseModel):
     @classmethod
     def _min_length(cls, value: str) -> str:
         if len(value) < 32:
-            raise ValueError("JWT secret_key must be at least 32 characters")
+            raise ValueError(
+                "JWT secret_key must be at least 32 characters. "
+                f"Generate one with: {GENERATE_SECRET_HINT}"
+            )
         return value
 
     @property
@@ -75,8 +103,8 @@ class RateLimitSettings(BaseModel):
     """Sliding-window rate limit applied per client IP and route."""
 
     enabled: bool = True
-    max_requests: int = 100
-    window_seconds: int = 60
+    max_requests: int = Field(default=100, ge=1)
+    window_seconds: int = Field(default=60, ge=1)
     # Paths that are never rate limited (health checks, docs, openapi schema).
     exempt_paths: tuple[str, ...] = (
         "/health/live",
@@ -85,9 +113,20 @@ class RateLimitSettings(BaseModel):
         "/redoc",
         "/openapi.json",
     )
-    # When true, read the client IP from the first hop of X-Forwarded-For. Only
-    # enable this when the app is behind a trusted proxy that sets the header.
+    # Number of trusted reverse proxies in front of the app. The client address is
+    # the Nth entry from the RIGHT of X-Forwarded-For (each proxy appends the peer
+    # it saw), so whatever the client itself put in the header is ignored.
+    # 0 = use the socket peer address and ignore the header entirely.
+    trusted_proxy_count: int = Field(default=0, ge=0)
+    # Deprecated: kept for backwards compatibility, equivalent to
+    # ``trusted_proxy_count=1`` when that is left at 0.
     trust_forwarded_for: bool = False
+
+    @property
+    def proxy_hops(self) -> int:
+        if self.trusted_proxy_count:
+            return self.trusted_proxy_count
+        return 1 if self.trust_forwarded_for else 0
 
 
 class Settings(BaseSettings):
@@ -121,6 +160,53 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def is_deployed(self) -> bool:
+        return self.environment in DEPLOYED_ENVIRONMENTS
+
+    def deployment_problems(self) -> list[str]:
+        """Return every reason this configuration is unsafe to deploy.
+
+        Enforced for staging/production; only reported elsewhere.
+        """
+
+        problems: list[str] = []
+        secret = self.jwt.secret_key
+        if secret in KNOWN_PUBLIC_SECRETS or "change_me" in secret.lower().replace("-", "_"):
+            problems.append(
+                "JWT__SECRET_KEY is a placeholder published in this repository, so anyone "
+                f"can forge tokens. Generate a real one with: {GENERATE_SECRET_HINT}"
+            )
+        elif len(set(secret)) < 8:
+            problems.append(
+                "JWT__SECRET_KEY has fewer than 8 distinct characters and is guessable. "
+                f"Generate a real one with: {GENERATE_SECRET_HINT}"
+            )
+        if self.debug:
+            problems.append("DEBUG=true must not be used outside local development.")
+        if "*" in self.cors_origins:
+            problems.append(
+                'CORS_ORIGINS contains "*" while credentials are allowed; list the exact '
+                "origins of your frontends instead."
+            )
+        return problems
+
+    @model_validator(mode="after")
+    def _guardrails(self) -> Settings:
+        problems = self.deployment_problems()
+        if problems and self.is_deployed:
+            bullet_list = "\n".join(f"  - {problem}" for problem in problems)
+            raise ValueError(
+                f"refusing to start with an unsafe configuration for "
+                f"ENVIRONMENT={self.environment}:\n{bullet_list}"
+            )
+        if self.jwt.secret_key == PLACEHOLDER_JWT_SECRET and self.environment == "local":
+            logger.warning(
+                "JWT__SECRET_KEY is the public placeholder; fine for local development, "
+                "refused in staging/production."
+            )
+        return self
 
 
 @lru_cache(maxsize=1)

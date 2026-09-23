@@ -21,7 +21,9 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Inject the application's database URL rather than hard-coding it in alembic.ini.
-config.set_main_option("sqlalchemy.url", settings.database.url)
+# The config object is a ConfigParser with interpolation, so a percent-encoded
+# password (``p%40ss`` for ``p@ss``) must have its "%" doubled or Alembic crashes.
+config.set_main_option("sqlalchemy.url", settings.database.url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 
