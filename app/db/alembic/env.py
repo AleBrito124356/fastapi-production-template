@@ -17,8 +17,11 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 config = context.config
 
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+# ``python -m app`` runs migrations in-process right before starting the server;
+# it sets ``configure_logger`` to False so alembic.ini does not replace the app's
+# logging. Existing loggers are never disabled either way.
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Inject the application's database URL rather than hard-coding it in alembic.ini.
 # The config object is a ConfigParser with interpolation, so a percent-encoded

@@ -8,7 +8,9 @@ Production guardrails
 ---------------------
 When ``ENVIRONMENT`` is ``staging`` or ``production`` the settings object refuses
 to build (and therefore the app refuses to start) if the configuration is unsafe:
-a public or guessable JWT secret, ``DEBUG=true`` or a wildcard CORS origin.
+a public or guessable JWT secret, ``DEBUG=true``, a wildcard CORS origin, or the
+in-process ``memory://`` Redis. ``python -m app check-config`` prints the same
+report without starting anything.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ KNOWN_PUBLIC_SECRETS = frozenset(
     }
 )
 DEPLOYED_ENVIRONMENTS = frozenset({"staging", "production"})
+MEMORY_REDIS_SCHEME = "memory://"
 
 _RATE_RE = re.compile(r"^\s*(\d+)\s*/\s*(\d+)?\s*([a-zA-Z]+)?\s*$")
 _RATE_UNITS = {
@@ -90,7 +93,7 @@ def default_route_limits(api_prefix: str) -> dict[str, str]:
 class DatabaseSettings(BaseModel):
     """Async SQLAlchemy database configuration."""
 
-    # asyncpg for Postgres in production; aiosqlite is used as a test fallback.
+    # asyncpg for Postgres in production; aiosqlite for tests and local mode.
     url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/app"
     echo: bool = False
     pool_size: int = 10
@@ -106,10 +109,16 @@ class DatabaseSettings(BaseModel):
 class RedisSettings(BaseModel):
     """Redis configuration used for caching, rate limiting and token revocation."""
 
+    # ``memory://`` selects an in-process fake (fakeredis) for local mode. It is
+    # refused in staging/production: its state is per process and lost on restart.
     url: str = "redis://localhost:6379/0"
     # Prefix applied to every key this application writes, so a shared Redis can be
     # namespaced per service.
     key_prefix: str = "app"
+
+    @property
+    def is_memory(self) -> bool:
+        return self.url.startswith(MEMORY_REDIS_SCHEME)
 
 
 class JWTSettings(BaseModel):
@@ -291,6 +300,11 @@ class Settings(BaseSettings):
             problems.append(
                 'CORS_ORIGINS contains "*" while credentials are allowed; list the exact '
                 "origins of your frontends instead."
+            )
+        if self.redis.is_memory:
+            problems.append(
+                "REDIS__URL=memory:// keeps revocations and rate limits inside one process "
+                "and loses them on restart; point it at a real Redis."
             )
         return problems
 
