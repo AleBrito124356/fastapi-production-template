@@ -39,6 +39,16 @@ All notable changes to this template are documented here. The format follows
   `.env*`, `.git`, virtualenvs, caches and local databases out of `COPY . .`.
 - `docker-compose.yml` no longer hard-codes the placeholder secret; it refuses
   to start until `JWT__SECRET_KEY` is set.
+- **Per-account login lockout** (`LOGIN_LOCKOUT__*`, default 5 failures per 15
+  minutes): brute force spread over many IPs is stopped; 429 + `Retry-After`
+  even for the right password until the window ends. Unknown emails behave the
+  same and keys are hashed, so nothing leaks. Wrong current passwords on
+  `POST /users/me/password` count too.
+- **Stricter limits on credential endpoints** by default: login and register
+  10/minute, refresh 30/minute per client (`RATE_LIMIT__ROUTE_LIMITS`).
+- The default rate-limit bucket is keyed by route template, not raw path, so
+  path parameters and random 404 paths no longer each get a fresh budget (and
+  a new Redis key).
 
 ### Added
 
@@ -50,11 +60,26 @@ All notable changes to this template are documented here. The format follows
 - OpenAPI documents the problem+json error responses of each auth endpoint.
 - `RATE_LIMIT__TRUSTED_PROXY_COUNT`; `RATE_LIMIT__TRUST_FORWARDED_FOR=true` is
   still accepted and means one proxy.
+- `RATE_LIMIT__FAIL_OPEN`: when Redis is down the limiter and lockout either
+  serve and log (default outside production) or answer 503 (default in
+  production). Before, every non-exempt endpoint returned 500.
+- Redis connection and timeout errors anywhere in a request become a 503
+  problem+json with `Retry-After` instead of a 500; token checks fail closed.
+- `app/cache.py`: `invalidate_function`, `refresh`, `cache_key`,
+  `bypass_cache()`, `exclude=` for parameters such as a DB session, and the
+  `CACHE__ENABLED` switch. The module went from 0% to 96% test coverage.
 - Tests run Alembic as a subprocess: a percent-encoded URL, and `upgrade head`
   plus `alembic check` so a model change without a migration fails the suite.
 
 ### Fixed
 
+- `@cached` keys collided across argument types because they were built with
+  `str()`: `lookup("1")` returned the cached result of `lookup(1)`, and
+  `lookup("None")` that of `lookup(None)`. Keys now bind the signature and
+  encode each value with its type. Unsupported argument types raise instead of
+  producing a `repr` key that never matches, and results that would not
+  round-trip through JSON (a `datetime` coming back as `str`) raise instead of
+  being silently stringified. A Redis failure no longer breaks the call.
 - Alembic crashed (`ValueError: invalid interpolation syntax`) when the database
   URL contained a percent-encoded character, e.g. a password with `@`.
 

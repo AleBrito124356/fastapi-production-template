@@ -24,6 +24,8 @@ os.environ.setdefault("LOG_JSON", "false")
 os.environ.setdefault("LOG_LEVEL", "WARNING")
 os.environ.setdefault("JWT__SECRET_KEY", "test-secret-key-that-is-at-least-32-characters")
 os.environ.setdefault("RATE_LIMIT__MAX_REQUESTS", "1000")
+# Per-route policies (10 logins/minute...) are exercised by their own tests.
+os.environ.setdefault("RATE_LIMIT__ROUTE_LIMITS", "{}")
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault("DATABASE__URL", TEST_DATABASE_URL)
@@ -37,6 +39,7 @@ from app.core.redis import set_redis  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.db.session import set_sessionmaker  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
+from redis.exceptions import ConnectionError as RedisConnectionError  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncSession,
     async_sessionmaker,
@@ -93,6 +96,41 @@ class LatencyRedis(fakeredis.aioredis.FakeRedis):
     async def execute_command(self, *args, **options):
         await asyncio.sleep(self.delay)
         return await super().execute_command(*args, **options)
+
+
+class _UnreachablePipeline:
+    """Buffers commands like a real pipeline; fails on execute, as a real one would."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    def __getattr__(self, _name):
+        return lambda *args, **kwargs: self
+
+    async def execute(self, *args, **kwargs):
+        raise RedisConnectionError("Error 111 connecting to redis:6379. Connection refused.")
+
+
+class DownRedis(fakeredis.aioredis.FakeRedis):
+    """A Redis client whose server is unreachable: every command raises."""
+
+    async def execute_command(self, *args, **options):
+        raise RedisConnectionError("Error 111 connecting to redis:6379. Connection refused.")
+
+    def pipeline(self, transaction=True, shard_hint=None):
+        return _UnreachablePipeline()
+
+
+@pytest.fixture
+def redis_down(redis_client):
+    """Swap in an unreachable Redis for the rest of the test (after redis_client)."""
+
+    client = DownRedis(decode_responses=True)
+    set_redis(client)
+    return client
 
 
 @pytest_asyncio.fixture

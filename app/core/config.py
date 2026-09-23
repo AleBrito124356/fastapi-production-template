@@ -14,6 +14,7 @@ a public or guessable JWT secret, ``DEBUG=true`` or a wildcard CORS origin.
 from __future__ import annotations
 
 import logging
+import re
 from functools import lru_cache
 from typing import Literal
 
@@ -35,6 +36,55 @@ KNOWN_PUBLIC_SECRETS = frozenset(
     }
 )
 DEPLOYED_ENVIRONMENTS = frozenset({"staging", "production"})
+
+_RATE_RE = re.compile(r"^\s*(\d+)\s*/\s*(\d+)?\s*([a-zA-Z]+)?\s*$")
+_RATE_UNITS = {
+    "s": 1,
+    "sec": 1,
+    "second": 1,
+    "seconds": 1,
+    "m": 60,
+    "min": 60,
+    "minute": 60,
+    "minutes": 60,
+    "h": 3600,
+    "hour": 3600,
+    "hours": 3600,
+    "d": 86400,
+    "day": 86400,
+    "days": 86400,
+}
+
+
+def parse_rate(spec: str) -> tuple[int, int]:
+    """Parse a rate such as ``"10/minute"``, ``"5/30s"`` or ``"100/1h"``.
+
+    Returns ``(max_requests, window_seconds)``. A bare number after the slash is a
+    number of seconds (``"10/60"``).
+    """
+
+    match = _RATE_RE.match(spec)
+    if match is None or (match[2] is None and match[3] is None):
+        raise ValueError(f"invalid rate {spec!r}; expected e.g. '10/minute', '5/30s' or '100/1h'")
+    count = int(match[1])
+    quantity = int(match[2]) if match[2] else 1
+    unit = (match[3] or "s").lower()
+    if unit not in _RATE_UNITS:
+        raise ValueError(f"invalid rate unit {unit!r} in {spec!r}; use s, m, h or d")
+    window = quantity * _RATE_UNITS[unit]
+    if count < 1 or window < 1:
+        raise ValueError(f"rate {spec!r} must allow at least 1 request per at least 1 second")
+    return count, window
+
+
+def default_route_limits(api_prefix: str) -> dict[str, str]:
+    """Stricter per-client limits for the credential-handling endpoints."""
+
+    return {
+        f"{api_prefix}/auth/login": "10/minute",
+        f"{api_prefix}/auth/register": "10/minute",
+        f"{api_prefix}/auth/refresh": "30/minute",
+    }
 
 
 class DatabaseSettings(BaseModel):
@@ -100,11 +150,22 @@ class JWTSettings(BaseModel):
 
 
 class RateLimitSettings(BaseModel):
-    """Sliding-window rate limit applied per client IP and route."""
+    """Sliding-window rate limits applied per client IP.
+
+    Every request counts against a default bucket per client, method and *route
+    template* (``/api/v1/users/{user_id}``, not the raw path), so path parameters
+    and random 404 paths cannot mint fresh buckets. Requests whose path starts
+    with a key of ``route_limits`` also count against that stricter policy.
+    """
 
     enabled: bool = True
     max_requests: int = Field(default=100, ge=1)
     window_seconds: int = Field(default=60, ge=1)
+    # Path prefix -> rate, e.g. {"/api/v1/auth/login": "10/minute"}. Left unset,
+    # it defaults to ``default_route_limits(API_V1_PREFIX)``; ``{}`` disables the
+    # per-route policies. As an env var it is JSON:
+    #   RATE_LIMIT__ROUTE_LIMITS='{"/api/v1/auth/login": "5/minute"}'
+    route_limits: dict[str, str] | None = None
     # Paths that are never rate limited (health checks, docs, openapi schema).
     exempt_paths: tuple[str, ...] = (
         "/health/live",
@@ -121,12 +182,43 @@ class RateLimitSettings(BaseModel):
     # Deprecated: kept for backwards compatibility, equivalent to
     # ``trusted_proxy_count=1`` when that is left at 0.
     trust_forwarded_for: bool = False
+    # What to do when Redis is unreachable: serve the request unthrottled (True)
+    # or answer 503 (False). Unset means fail open everywhere except production.
+    # The per-account login lockout follows the same policy.
+    fail_open: bool | None = None
+
+    @field_validator("route_limits")
+    @classmethod
+    def _validate_route_limits(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return value
+        for path, spec in value.items():
+            if not path.startswith("/"):
+                raise ValueError(f"route_limits key {path!r} must be a path starting with '/'")
+            parse_rate(spec)
+        return value
 
     @property
     def proxy_hops(self) -> int:
         if self.trusted_proxy_count:
             return self.trusted_proxy_count
         return 1 if self.trust_forwarded_for else 0
+
+
+class LoginLockoutSettings(BaseModel):
+    """Per-account brute-force protection, independent of the client IP."""
+
+    enabled: bool = True
+    # Failed logins allowed per account within the window. The next attempt, with
+    # or without the right password, gets 429 until the window expires.
+    max_attempts: int = Field(default=5, ge=1)
+    window_seconds: int = Field(default=900, ge=1)
+
+
+class CacheSettings(BaseModel):
+    """Global switch for the ``@cached`` decorator in ``app/cache.py``."""
+
+    enabled: bool = True
 
 
 class Settings(BaseSettings):
@@ -156,6 +248,8 @@ class Settings(BaseSettings):
     redis: RedisSettings = Field(default_factory=RedisSettings)
     jwt: JWTSettings = Field(default_factory=JWTSettings)
     rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
+    login_lockout: LoginLockoutSettings = Field(default_factory=LoginLockoutSettings)
+    cache: CacheSettings = Field(default_factory=CacheSettings)
 
     @property
     def is_production(self) -> bool:
@@ -164,6 +258,14 @@ class Settings(BaseSettings):
     @property
     def is_deployed(self) -> bool:
         return self.environment in DEPLOYED_ENVIRONMENTS
+
+    @property
+    def limiter_fail_open(self) -> bool:
+        """Whether rate limiting and login lockout let requests through without Redis."""
+
+        if self.rate_limit.fail_open is not None:
+            return self.rate_limit.fail_open
+        return not self.is_production
 
     def deployment_problems(self) -> list[str]:
         """Return every reason this configuration is unsafe to deploy.
@@ -193,7 +295,10 @@ class Settings(BaseSettings):
         return problems
 
     @model_validator(mode="after")
-    def _guardrails(self) -> Settings:
+    def _defaults_and_guardrails(self) -> Settings:
+        if self.rate_limit.route_limits is None:
+            self.rate_limit.route_limits = default_route_limits(self.api_v1_prefix)
+
         problems = self.deployment_problems()
         if problems and self.is_deployed:
             bullet_list = "\n".join(f"  - {problem}" for problem in problems)

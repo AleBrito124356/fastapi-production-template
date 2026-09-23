@@ -12,6 +12,7 @@ from collections.abc import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import lockout
 from app.core.exceptions import (
     AuthError,
     BadRequestError,
@@ -57,8 +58,13 @@ class UserService:
         return user
 
     async def authenticate(self, email: str, password: str) -> TokenPair:
-        """Check credentials and start a new login session (token family)."""
+        """Check credentials and start a new login session (token family).
 
+        Failed checks count towards the per-account lockout (``app/core/lockout``),
+        which also applies to emails that are not registered.
+        """
+
+        await lockout.ensure_not_locked(email)
         user = await self.repo.get_by_email(email)
 
         # Verify against a stored hash when the user exists, otherwise burn the
@@ -66,11 +72,14 @@ class UserService:
         # roughly constant and avoids leaking which emails are registered.
         if user is None:
             burn_password_check(password)
+            await lockout.register_failure(email)
             raise _invalid_credentials()
 
         if not verify_password(password, user.hashed_password):
+            await lockout.register_failure(email)
             raise _invalid_credentials()
 
+        await lockout.reset(email)
         if not user.is_active:
             raise ForbiddenError("This account is disabled")
 
@@ -137,10 +146,15 @@ class UserService:
         """Change the password after re-authentication and end every other session.
 
         Returns a fresh token pair (a new session) so the caller stays logged in.
+        Wrong current passwords count towards the same per-account lockout as
+        logins, so a stolen access token cannot brute-force the password here.
         """
 
+        await lockout.ensure_not_locked(user.email)
         if not verify_password(current_password, user.hashed_password):
+            await lockout.register_failure(user.email)
             raise ForbiddenError("Current password is incorrect")
+        await lockout.reset(user.email)
         if new_password == current_password:
             raise BadRequestError("The new password must be different from the current one")
 

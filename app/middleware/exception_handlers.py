@@ -3,7 +3,8 @@
 Every error leaves the app as ``application/problem+json`` with a consistent
 shape and the request id attached. Unexpected exceptions are logged in full
 server-side but the client only ever sees a generic 500 — no stack traces, no
-internal messages.
+internal messages. Losing the connection to Redis is not a bug in the request,
+so it is reported as a retryable 503 instead of a 500.
 """
 
 from __future__ import annotations
@@ -11,10 +12,12 @@ from __future__ import annotations
 import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
 
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, ServiceUnavailableError
 from app.core.logging import current_request_id
 from app.middleware.problem import problem_response
 
@@ -84,6 +87,22 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
     )
 
 
+async def backend_unavailable_handler(request: Request, exc: Exception) -> JSONResponse:
+    # Token revocation cannot be checked without Redis, so authenticated requests
+    # fail closed; a 503 with Retry-After tells clients and load balancers to retry.
+    logger.error("backend_unavailable", path=request.url.path, error=str(exc))
+    unavailable = ServiceUnavailableError()
+    return problem_response(
+        status_code=unavailable.status_code,
+        title=unavailable.title,
+        detail=unavailable.detail,
+        error_type=unavailable.error_type,
+        instance=request.url.path,
+        request_id=current_request_id(),
+        headers=unavailable.headers,
+    )
+
+
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     # Full traceback to logs; opaque message to the client.
     logger.exception("unhandled_exception", path=request.url.path)
@@ -100,4 +119,6 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AppError, app_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(RequestValidationError, validation_error_handler)  # type: ignore[arg-type]
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(RedisConnectionError, backend_unavailable_handler)
+    app.add_exception_handler(RedisTimeoutError, backend_unavailable_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)

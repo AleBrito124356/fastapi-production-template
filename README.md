@@ -22,8 +22,8 @@ This template makes those decisions once, correctly, and documents *why*. It's a
 | **Auth** | Argon2id hashing (`argon2-cffi`), JWT access + refresh grouped in **token families** (one per login): atomic single-use refresh rotation, replay detection that revokes the whole session, logout that kills the access token too, `logout-all`, password change that requires the current password and ends every other session |
 | **Database** | SQLAlchemy 2.0 async (`asyncpg`), UUID + timestamp mixins, request-scoped sessions, Alembic wired for async with an initial migration committed |
 | **Feature slices** | `users/` = model → schema → repository → service → router; copy it to add a resource |
-| **Caching** | `@cached` Redis decorator with TTL, deterministic keys, and explicit invalidation helpers |
-| **Rate limiting** | Redis sliding-window per IP + route, `X-RateLimit-*` headers, 429 problem+json with `Retry-After` |
+| **Caching** | `@cached` Redis decorator: keys built from the bound signature with type-tagged values (no `1`/`"1"` collisions), refuses values that would not round-trip through JSON, runs uncached when Redis is down, invalidation per call / function / namespace, `refresh`, `bypass_cache()` |
+| **Abuse protection** | Redis sliding-window limits per client IP and route *template*, stricter per-route policies (login/register 10/min, refresh 30/min by default), per-account login lockout that survives IP rotation, proxy-aware client IPs, `X-RateLimit-*` headers, 429 problem+json with `Retry-After`, explicit fail-open/fail-closed policy when Redis is down |
 | **Errors** | Global handlers emitting RFC 9457 `application/problem+json`; never leaks stack traces to clients |
 | **Logging** | `structlog` JSON logs, per-request `request_id` bound to every line and echoed as a header |
 | **Health** | `/health/live` liveness + `/health/ready` readiness that checks Postgres and Redis |
@@ -239,7 +239,18 @@ Strict replay detection logs a user out if two browser tabs refresh with the sam
 
 **Why the session does not auto-commit.** `get_db` yields a session and rolls back on exception, but commits are explicit in the service layer. Transaction boundaries are visible in the code that owns the write, not hidden in a dependency.
 
-**Why a sliding window for rate limiting.** A fixed-window counter lets a client send `2 × limit` requests across a window boundary. The sorted-set sliding window counts only the requests actually inside the trailing window, and trims old entries in the same atomic pipeline.
+**Why a sliding window for rate limiting.** A fixed-window counter lets a client send `2 × limit` requests across a window boundary. The sorted-set sliding window counts only the requests actually inside the trailing window, and trims old entries in the same atomic pipeline. The default bucket is keyed by client IP, method and the *route template* (`/items/{item_id}`), not the raw path: otherwise every distinct id, or every random 404 path, gets a fresh budget and a new Redis key. Credential endpoints get stricter policies on top (`RATE_LIMIT__ROUTE_LIMITS`, a JSON map of path prefix to rate such as `{"/api/v1/auth/login": "10/minute"}`; `{}` disables them); a request must fit every bucket it belongs to, and the headers describe the tightest one.
+
+**Why a per-account lockout on top of IP limits.** An attacker with many IP addresses spreads password guesses thin enough that no per-IP limit notices. `app/core/lockout.py` counts failed password checks per account (`LOGIN_LOCKOUT__MAX_ATTEMPTS`, default 5 per `LOGIN_LOCKOUT__WINDOW_SECONDS`, default 900): after that, login answers 429 with `Retry-After` until the window ends, even for the right password, and without spending an Argon2 verification. A successful login resets the counter. Unknown emails are counted exactly like real ones and the Redis key is a hash of the email, so the lockout reveals nothing about which accounts exist. The wrong-current-password path of `POST /users/me/password` counts too, so a stolen access token cannot brute-force the password there. The trade-off is that anyone who knows an email can lock that account for one window; keep the window short.
+
+**Why an explicit Redis failure policy.** Each Redis consumer decides what an outage means instead of turning it into a 500:
+
+| Consumer | Redis down | Why |
+| --- | --- | --- |
+| Rate limiter, login lockout | `RATE_LIMIT__FAIL_OPEN`: serve and log `rate_limit_backend_unavailable` (default outside production) or 503 (default in production) | availability vs. abuse protection is a deployment decision |
+| Token revocation checks | always 503 problem+json with `Retry-After` | a token that cannot be checked must not be trusted |
+| `@cached` | run the function uncached, log `cache_backend_unavailable` | a cache is an optimisation, never a dependency |
+| `/health/ready` | 503 with `{"redis": "error"}` | drain traffic from the instance |
 
 ## Adding a feature slice
 
@@ -269,7 +280,7 @@ The model is picked up by Alembic automatically as long as it's imported in `app
 - **Proxy IPs**: set `RATE_LIMIT__TRUSTED_PROXY_COUNT` to the number of reverse proxies you control in front of the app (default 0: use the socket peer and ignore `X-Forwarded-For`). Proxies such as nginx with `$proxy_add_x_forwarded_for` *append* the address they saw, so the client controls everything to the left; the limiter therefore takes the Nth entry from the **right**, and falls back to the peer when the header has fewer entries or the entry is not an IP. Reading the first (leftmost) entry, as the old `TRUST_FORWARDED_FOR=true` did, let any client rotate its rate-limit identity per request. The old flag is still accepted and now means one proxy. If uvicorn itself already rewrites the peer (`--forwarded-allow-ips`), keep the count at 0.
 - **Health checks**: point liveness at `/health/live` and readiness at `/health/ready`. Readiness returns 503 when Postgres or Redis is unreachable so traffic drains cleanly.
 - **Logs**: keep `LOG_JSON=true` in production and ship stdout to your log aggregator; every line has `request_id`, `level`, and timing.
-- **Redis**: caching, rate limiting, and revocation all share one Redis. Use a managed instance with persistence if you rely on revocation surviving a restart.
+- **Redis**: caching, rate limiting, login lockout and revocation all share one Redis. Use a managed instance with persistence if you rely on revocation surviving a restart. Decide `RATE_LIMIT__FAIL_OPEN` deliberately; see the failure-policy table above.
 
 ## Related projects
 

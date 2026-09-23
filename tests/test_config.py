@@ -132,3 +132,61 @@ def test_the_app_itself_refuses_to_start_with_the_placeholder_in_production():
     assert result.returncode != 0
     assert "refusing to start with an unsafe configuration" in result.stderr
     assert "DEBUG=true" in result.stderr
+
+
+def test_route_limits_default_to_the_credential_endpoints(monkeypatch):
+    assert build(monkeypatch).rate_limit.route_limits == {
+        "/api/v1/auth/login": "10/minute",
+        "/api/v1/auth/register": "10/minute",
+        "/api/v1/auth/refresh": "30/minute",
+    }
+    # The defaults follow a custom API prefix.
+    custom = build(monkeypatch, API_V1_PREFIX="/v2").rate_limit.route_limits or {}
+    assert set(custom) == {"/v2/auth/login", "/v2/auth/register", "/v2/auth/refresh"}
+
+
+def test_route_limits_are_parsed_from_json_and_validated(monkeypatch):
+    limits = build(monkeypatch, RATE_LIMIT__ROUTE_LIMITS='{"/api/v1/auth/login": "5/30s"}')
+    assert limits.rate_limit.route_limits == {"/api/v1/auth/login": "5/30s"}
+    assert build(monkeypatch, RATE_LIMIT__ROUTE_LIMITS="{}").rate_limit.route_limits == {}
+
+    with pytest.raises(ValidationError, match="invalid rate"):
+        build(monkeypatch, RATE_LIMIT__ROUTE_LIMITS='{"/api/v1/auth/login": "lots"}')
+    with pytest.raises(ValidationError, match="must be a path"):
+        build(monkeypatch, RATE_LIMIT__ROUTE_LIMITS='{"auth/login": "5/minute"}')
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ("10/minute", (10, 60)),
+        ("5/30s", (5, 30)),
+        ("100/1h", (100, 3600)),
+        ("10/60", (10, 60)),
+        ("3 / 2 m", (3, 120)),
+        ("1/day", (1, 86400)),
+    ],
+)
+def test_parse_rate(spec, expected):
+    from app.core.config import parse_rate
+
+    assert parse_rate(spec) == expected
+
+
+@pytest.mark.parametrize("spec", ["10/", "x/minute", "10/fortnight", "0/minute", "10/0s", ""])
+def test_parse_rate_rejects_nonsense(spec):
+    from app.core.config import parse_rate
+
+    with pytest.raises(ValueError):
+        parse_rate(spec)
+
+
+def test_lockout_and_cache_settings_from_env(monkeypatch):
+    for key in ("LOGIN_LOCKOUT__MAX_ATTEMPTS", "LOGIN_LOCKOUT__WINDOW_SECONDS", "CACHE__ENABLED"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LOGIN_LOCKOUT__MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("LOGIN_LOCKOUT__WINDOW_SECONDS", "60")
+    monkeypatch.setenv("CACHE__ENABLED", "false")
+    settings = build(monkeypatch)
+    assert (settings.login_lockout.max_attempts, settings.login_lockout.window_seconds) == (3, 60)
+    assert settings.cache.enabled is False

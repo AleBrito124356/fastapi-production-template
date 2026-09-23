@@ -47,7 +47,8 @@ def _problems(*codes: int) -> dict[int | str, dict[str, Any]]:
         401: "Missing, invalid, expired or revoked credentials",
         403: "Authenticated but not allowed",
         409: "Conflict",
-        429: "Too many requests; see Retry-After",
+        429: "Too many requests (rate limit or login lockout); see Retry-After",
+        503: "Redis is unreachable, so tokens or limits cannot be checked",
     }
     return {code: {"description": descriptions[code], **_PROBLEM} for code in codes}
 
@@ -76,7 +77,7 @@ async def register(data: UserCreate, service: UserServiceDep) -> UserRead:
     "/login",
     response_model=TokenResponse,
     summary="Log in and start a new session",
-    responses=_problems(401, 403, 429),
+    responses=_problems(401, 403, 429, 503),
 )
 async def login(data: LoginRequest, service: UserServiceDep) -> TokenResponse:
     return _token_response(await service.authenticate(data.email, data.password))
@@ -91,7 +92,7 @@ async def login(data: LoginRequest, service: UserServiceDep) -> TokenResponse:
         "already redeemed is treated as a replay and revokes the whole session, "
         "including the tokens issued by the earlier rotation."
     ),
-    responses=_problems(401, 403, 429),
+    responses=_problems(401, 403, 429, 503),
 )
 async def refresh(data: RefreshRequest, service: UserServiceDep) -> TokenResponse:
     return _token_response(await service.refresh(data.refresh_token))
@@ -106,7 +107,7 @@ async def refresh(data: RefreshRequest, service: UserServiceDep) -> TokenRespons
         "that access token and its refresh token immediately. If `refresh_token` is "
         "given, its session is ended too; it must belong to the caller (else 403)."
     ),
-    responses=_problems(401, 403),
+    responses=_problems(401, 403, 503),
 )
 async def logout(
     principal: CurrentPrincipal,
@@ -125,7 +126,7 @@ async def logout(
     "/logout-all",
     response_model=Message,
     summary="End every session of the current user",
-    responses=_problems(401),
+    responses=_problems(401, 503),
 )
 async def logout_all(user: CurrentUser, service: UserServiceDep) -> Message:
     await service.logout_everywhere(user)
@@ -136,7 +137,7 @@ async def logout_all(user: CurrentUser, service: UserServiceDep) -> Message:
     "/me",
     response_model=UserRead,
     summary="Get the current user",
-    responses=_problems(401, 403),
+    responses=_problems(401, 403, 503),
 )
 async def read_me(user: CurrentUser) -> UserRead:
     return UserRead.model_validate(user)
@@ -167,7 +168,7 @@ async def update_me(
         "current password is a 403, not a 401, so client refresh-on-401 logic does "
         "not loop."
     ),
-    responses=_problems(400, 401, 403, 429),
+    responses=_problems(400, 401, 403, 429, 503),
 )
 async def change_password(
     data: ChangePasswordRequest,

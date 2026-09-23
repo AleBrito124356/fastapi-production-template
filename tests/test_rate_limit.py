@@ -144,3 +144,103 @@ def test_forwarded_entries_are_normalised(raw, expected):
     from app.middleware.rate_limit import _parse_ip
 
     assert _parse_ip(raw) == expected
+
+
+# --------------------------------------------------------------------------- #
+# Per-route policies and route-template buckets
+# --------------------------------------------------------------------------- #
+async def test_login_policy_trips_while_other_routes_still_pass(client, monkeypatch):
+    monkeypatch.setattr(settings.rate_limit, "route_limits", {"/api/v1/auth/login": "3/minute"})
+    monkeypatch.setattr(settings.login_lockout, "enabled", False)
+
+    statuses = []
+    for i in range(5):
+        response = await client.post(
+            "/api/v1/auth/login", json={"email": f"nobody{i}@example.com", "password": "x"}
+        )
+        statuses.append(response.status_code)
+    assert statuses == [401, 401, 401, 429, 429]
+    assert "3 requests per 60s" in response.json()["detail"]
+    assert response.headers["x-ratelimit-limit"] == "3"
+
+    # The global default bucket is far from full: other routes are unaffected.
+    other = await client.get("/api/v1/users/me")
+    assert other.status_code == 401
+    assert int(other.headers["x-ratelimit-remaining"]) > 900
+
+
+async def test_policy_prefix_matches_on_segment_boundaries(client, monkeypatch):
+    monkeypatch.setattr(settings.rate_limit, "route_limits", {"/api/v1/auth": "2/minute"})
+
+    # /api/v1/auth/* shares the policy; /api/v1/authz would not.
+    first = await client.post("/api/v1/auth/refresh", json={"refresh_token": "x"})
+    second = await client.post("/api/v1/auth/logout")
+    third = await client.post("/api/v1/auth/refresh", json={"refresh_token": "x"})
+    assert [first.status_code, second.status_code, third.status_code] == [401, 401, 429]
+    assert (await client.get("/api/v1/authz")).status_code == 404
+
+
+async def test_random_paths_share_one_bucket_and_one_key(client, monkeypatch, redis_client):
+    monkeypatch.setattr(settings.rate_limit, "max_requests", 3)
+
+    statuses = [(await client.get(f"/does-not-exist/{i}")).status_code for i in range(6)]
+    assert statuses == [404, 404, 404, 429, 429, 429]
+    keys = [key async for key in redis_client.scan_iter(match="*ratelimit*")]
+    assert len(keys) == 1
+
+
+async def test_path_parameters_share_their_route_bucket(monkeypatch, sessionmaker, redis_client):
+    from app.main import create_app
+    from httpx import ASGITransport, AsyncClient
+
+    app = create_app()
+
+    @app.get("/items/{item_id}")
+    async def read_item(item_id: int) -> dict[str, int]:
+        return {"item_id": item_id}
+
+    monkeypatch.setattr(settings.rate_limit, "max_requests", 3)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as ac:
+        statuses = [(await ac.get(f"/items/{i}")).status_code for i in range(5)]
+
+    assert statuses == [200, 200, 200, 429, 429]
+    keys = [key async for key in redis_client.scan_iter(match="*ratelimit*")]
+    assert keys == [f"{settings.redis.key_prefix}:ratelimit:127.0.0.1:GET:/items/{{item_id}}"]
+
+
+# --------------------------------------------------------------------------- #
+# Redis outages
+# --------------------------------------------------------------------------- #
+async def test_fail_open_serves_requests_when_redis_is_down(client, monkeypatch, redis_down):
+    monkeypatch.setattr(settings.rate_limit, "fail_open", True)
+
+    response = await client.get("/api/v1/users/me")
+    # The limiter stepped aside; the endpoint itself answered (no token -> 401).
+    assert response.status_code == 401
+    assert "x-ratelimit-limit" not in response.headers
+
+
+async def test_fail_closed_returns_503_problem_json(client, monkeypatch, redis_down):
+    monkeypatch.setattr(settings.rate_limit, "fail_open", False)
+
+    response = await client.get("/api/v1/users/me")
+    assert response.status_code == 503
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert response.headers["retry-after"] == "5"
+    assert response.json()["title"] == "Service Unavailable"
+
+    # Health probes are exempt and report the outage themselves.
+    ready = await client.get("/health/ready")
+    assert ready.status_code == 503
+    assert ready.json()["checks"]["redis"] == "error"
+
+
+def test_fail_open_default_depends_on_the_environment(monkeypatch):
+    assert settings.rate_limit.fail_open is None
+    monkeypatch.setattr(settings, "environment", "production")
+    assert settings.limiter_fail_open is False
+    monkeypatch.setattr(settings, "environment", "staging")
+    assert settings.limiter_fail_open is True
+    monkeypatch.setattr(settings.rate_limit, "fail_open", True)
+    monkeypatch.setattr(settings, "environment", "production")
+    assert settings.limiter_fail_open is True
